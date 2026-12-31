@@ -10,9 +10,7 @@
    - Scrapes **18 outlets** configured in `sources.json` (12 major international outlets + 6 Indian national English outlets).
    - Stores outlet metadata alongside each article: country, editorial leaning (`which winged`), corporate owners/funding, and key people.
    - Extracts embedded video/player URLs and splits article bodies into citation-indexed sentences (`DOC-<id>-S<n>`).
-2. **Historical Lookup via Wayback Machine (`main.py wayback`)**
-   - Queries the Internet Archive CDX API (`waybackpy`) across past years for archived URLs matching target keywords/entities.
-3. **Structured Output Document (`data/formatted_news.txt`)**
+2. **Structured Output Document (`data/formatted_news.txt`)**
    - Automatically formats scraped articles into a consistent template with blank slots (`[ai1 output]`, `[ai2 output]`, `[names mentioned in news and background of the people]`) ready for your AI stages to populate.
 
 ## Setup (Scraper Only)
@@ -58,3 +56,11 @@ Prompt templates and stage specs for your own AI models live in [`instructions/`
 - `04_video_social_intent.md` — Video transcript/clip + social post analysis
 - `05_final_report.md` — Comprehensive final report with verbatim quotes & clip timestamps
 
+## FEATURES TO BE ADDED:
+
+1. **Historical Lookup via Wayback Machine (`main.py wayback`)**
+   - Queries the Internet Archive CDX API (`waybackpy`) across past years for archived URLs matching target keywords/entities.
+2. **Multiple LLMs/localLLMs**
+   - Local run LLMs each with their instructions on what to do on the data such as seeing what intention the text has and what emotions the aritcle conveys
+   - compares the data from two different sites to see how the data is put together
+   - compares global and local news site reports to compare framing of situations.
