@@ -1,1 +1,28 @@
+# Virtual environments & Python caches
 .venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Local scraped data & SQLite databases
+data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Local tests (kept local, not tracked on GitHub)
+tests/
+
+# Local AI model weights (Bring Your Own AI - never commit models)
+models/
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+
+# Editor / OS
+.vscode/
+.DS_Store

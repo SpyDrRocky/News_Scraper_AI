@@ -1,0 +1,4 @@
+scrapling[fetchers]>=0.4
+trafilatura>=2.0
+waybackpy>=3.0
+feedparser>=6.0
