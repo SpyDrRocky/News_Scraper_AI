@@ -43,7 +43,9 @@ class ScrapedArticle:
     author: str | None = None
     published_at: str | None = None
     media_urls: list[str] = field(default_factory=list)
+    article_links: list[str] = field(default_factory=list)
     query_tag: str | None = None
+    run_id: str | None = None
     ai1_output: str | None = None
     ai2_output: str | None = None
     extra_ai_outputs: dict[str, str] = field(default_factory=dict)

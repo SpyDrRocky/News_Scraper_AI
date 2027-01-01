@@ -6,12 +6,18 @@
 
 ## What the Scraper Does
 
-1. **Multi-Source Live Scraping (`main.py scrape`)**
+1. **Time-Window Live Scraping (`main.py scrape`)**
    - Scrapes **18 outlets** configured in `sources.json` (12 major international outlets + 6 Indian national English outlets).
    - Stores outlet metadata alongside each article: country, editorial leaning (`which winged`), corporate owners/funding, and key people.
-   - Extracts embedded video/player URLs and splits article bodies into citation-indexed sentences (`DOC-<id>-S<n>`).
-2. **Structured Output Document (`data/formatted_news.txt`)**
-   - Automatically formats scraped articles into a consistent template with blank slots (`[ai1 output]`, `[ai2 output]`, `[names mentioned in news and background of the people]`) ready for your AI stages to populate.
+   - Extracts embedded video/player URLs, outbound links, and splits article bodies into citation-indexed sentences (`DOC-<id>-S<n>`).
+   - **Smart Checkpoint Window:** On first run, scrapes from `00:00` today (local timezone) up to the exact start time of the scrape. That start time is saved per outlet so every future run automatically fetches from your last scrape up to the new start time—even if you skip a day.
+2. **Silent-Edit & Revision Tracking (`main.py checkchanges`, `waybackdiff`, `showdiffs`)**
+   - Compares saved articles against their oldest Wayback Machine snapshot (`waybackdiff`) or re-fetches live URLs later against your local Version 1 (`checkchanges`).
+   - Generates **side-by-side Old vs. New diffs** with exact citation IDs (`[DOC-x-WB-OLD-n]` / `[DOC-x-REV-OLD-n]`) for changed headlines, sentences, and links.
+3. **Structured Output Document (`data/formatted_news.txt`)**
+   - Automatically formats scraped articles (and detected diffs) into a consistent template with blank slots (`[ai1 output]`, `[ai2 output]`, `[names mentioned in news and background of the people]`) ready for your AI stages to populate.
+4. **BYO-AI Terminal Runner (`main.py ask`)**
+   - Feed any slice of `data/news.db` (or any text file) into your own local Ollama model with your custom prompt or instruction file—automatically sizing the context window (`num_ctx`) to fit the entire input without silently truncating data.
 
 ## Setup (Scraper Only)
 
@@ -26,25 +32,31 @@ scrapling install
 
 ## Usage
 
-See [`SCRAPER_USAGE.md`](SCRAPER_USAGE.md) for full CLI options, or run:
-
 ```bash
-# Scrape up to 3 latest articles per outlet and update data/formatted_news.txt
-python main.py scrape --perlatestlimit 3
+# Scrape all new articles since last scrape (or 00:00 local today on first run)
+python main.py scrape
 
-# Scrape only Indian national outlets
+# Scrape only Indian national outlets (or cap to N articles per outlet)
 python main.py scrape --country India --perlatestlimit 5
 
-# Historical Wayback Machine scrape
-python main.py wayback --keyword "cuba" --from-date 20220101 --to-date 20251231 --limit 3
-
-# Inspect scraped database
+# Inspect or export scraped database
 python main.py inspectlatest --limit 5
 python main.py inspectall
-
-# Export JSON or re-render the formatted document
 python main.py export --out data/export.json
 python main.py render --out data/formatted_news.txt
+
+# Check for silent edits & view side-by-side diffs
+python main.py waybackdiff --limit 10
+python main.py checkchanges --limit 20
+python main.py showdiffs
+
+# Clear latest run or wipe all scraped/processed data
+python main.py clearlatestdat
+python main.py clearalldat
+
+# Ask your own local Ollama model about any data slice or text file (auto-sizes num_ctx)
+python main.py ask --model <your-ollama-model> --country India --keyword "tariff" --include-diffs --prompt "Compare the framing across outlets."
+python main.py ask --model <your-ollama-model> --data-file data/formatted_news.txt --prompt-file instructions/01_ai1_psychology_framing.md --chat
 ```
 
 ## AI Instructions (`instructions/`)
@@ -58,9 +70,9 @@ Prompt templates and stage specs for your own AI models live in [`instructions/`
 
 ## FEATURES TO BE ADDED:
 
-1. **Historical Lookup via Wayback Machine (`main.py wayback`)**
-   - Queries the Internet Archive CDX API (`waybackpy`) across past years for archived URLs matching target keywords/entities.
-2. **Multiple LLMs/localLLMs**
-   - Local run LLMs each with their instructions on what to do on the data such as seeing what intention the text has and what emotions the aritcle conveys
-   - compares the data from two different sites to see how the data is put together
-   - compares global and local news site reports to compare framing of situations.
+1. **Historical Multi-Year Search via Wayback Machine (`main.py wayback`)**
+   - Broad multi-year CDX keyword discovery across archived news domains (in progress alongside revision diffing).
+2. **Automated Multi-Stage Local LLM Pipeline**
+   - Local run LLMs each with their instructions on what to do on the data such as seeing what intention the text has and what emotions the article conveys
+   - Compares the data from two different sites to see how the data is put together
+   - Compares global and local news site reports to compare framing of situations

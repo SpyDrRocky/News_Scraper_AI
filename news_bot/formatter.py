@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .diff_utils import format_side_by_side_diff
+
 
 def _clean_text(value: str | None) -> str:
     """Return stripped text or empty string when missing."""
@@ -25,6 +27,32 @@ def _format_owners_block(article: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _format_revisions_block(article: dict[str, Any]) -> str:
+    """Format side-by-side Old vs. New diffs when silent edits were detected."""
+    revisions = article.get("revisions") or []
+    if not revisions:
+        return ""
+
+    rendered: list[str] = []
+    for rev in revisions:
+        src = rev.get("comparison_source", "revision")
+        ts = rev.get("old_timestamp") or "unknown"
+        old_label = f"OLD ({src} @ {ts})"
+        new_label = "NEW (current)"
+        rendered.append(
+            format_side_by_side_diff(
+                old_label=old_label,
+                new_label=new_label,
+                old_title=rev.get("old_title", ""),
+                new_title=rev.get("new_title", ""),
+                sentence_changes=rev.get("changes", []),
+                removed_links=rev.get("removed_links", []),
+                added_links=rev.get("added_links", []),
+            )
+        )
+    return "\n\n".join(rendered)
+
+
 def format_article_block(article: dict[str, Any]) -> str:
     """Format a single article into the user's structured document block.
 
@@ -38,6 +66,7 @@ def format_article_block(article: dict[str, Any]) -> str:
     title = _clean_text(article.get("title"))
     body = _clean_text(article.get("raw_text"))
 
+    revisions_block = _format_revisions_block(article)
     ai1 = _clean_text(article.get("ai1_output"))
     ai2 = _clean_text(article.get("ai2_output"))
     extra_ai: dict[str, str] = article.get("extra_ai_outputs") or {}
@@ -60,6 +89,9 @@ def format_article_block(article: dict[str, Any]) -> str:
         f"[site]: {site} | [which winged]: {wing} | [country]: {country}",
         "[entire news block]:",
         news_block,
+        "",
+        "[revisions / silent edits (old vs new)]:",
+        revisions_block,
         "",
         "[ai1 output]:",
         ai1,

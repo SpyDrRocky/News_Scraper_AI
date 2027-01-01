@@ -113,3 +113,35 @@ def extract_media_urls(page: Any, base_url: str) -> list[str]:
                 found.append(cleaned)
 
     return found
+
+
+def extract_article_links(page: Any, base_url: str) -> list[str]:
+    """Extract content hyperlinks from an article page for revision link-diffing."""
+    if page is None:
+        return []
+
+    selectors = [
+        "article a::attr(href)",
+        "main a::attr(href)",
+        "p a::attr(href)",
+    ]
+
+    found: list[str] = []
+    seen: set[str] = set()
+
+    for selector in selectors:
+        try:
+            raw_values = page.css(selector).getall()
+        except Exception:
+            continue
+        for val in raw_values:
+            if not val:
+                continue
+            cleaned = urljoin(base_url, str(val).strip())
+            if not cleaned.startswith(("http://", "https://")):
+                continue
+            if cleaned not in seen:
+                seen.add(cleaned)
+                found.append(cleaned)
+
+    return found

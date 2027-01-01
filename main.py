@@ -8,6 +8,13 @@ import logging
 import sys
 from pathlib import Path
 
+from news_bot.ask_ai import (
+    DEFAULT_OLLAMA_HOST,
+    DEFAULT_SYSTEM_PROMPT,
+    ask_ollama,
+    build_data_slice,
+    estimate_context_window,
+)
 from news_bot.config import (
     DEFAULT_DB_PATH,
     DEFAULT_REPORT_PATH,
@@ -15,8 +22,11 @@ from news_bot.config import (
     OutletConfig,
     load_outlets,
 )
+from news_bot.date_utils import parse_timestamp_utc
 from news_bot.db import NewsDatabase
+from news_bot.diff_utils import format_side_by_side_diff
 from news_bot.formatter import write_formatted_document
+from news_bot.revisions import RevisionChecker
 from news_bot.scraper import NewsScraper
 from news_bot.wayback import WaybackScraper
 from news_bot.wikidata import fetch_outlet_metadata
@@ -84,8 +94,31 @@ def build_parser() -> argparse.ArgumentParser:
     scrape_cmd.add_argument(
         "--perlatestlimit",
         type=int,
+        default=0,
+        help="Optional cap on new articles per outlet (default: 0 = all articles in window).",
+    )
+    scrape_cmd.add_argument(
+        "--max-per-outlet",
+        type=int,
+        default=100,
+        help="Safety ceiling per outlet when --perlatestlimit is 0 (default: 100).",
+    )
+    scrape_cmd.add_argument(
+        "--since",
+        type=str,
+        default=None,
+        help="Manual lower-bound date/time (e.g. '2026-12-30T21:15:00' or '2026-12-30').",
+    )
+    scrape_cmd.add_argument(
+        "--ignore-history",
+        action="store_true",
+        help="Ignore saved scrape timestamps and pull from 00:00 local time today.",
+    )
+    scrape_cmd.add_argument(
+        "--overlap-minutes",
+        type=int,
         default=5,
-        help="Max new articles to save per outlet (default: 5).",
+        help="Overlap minutes before last scrape finish time to avoid missed articles (default: 5).",
     )
     scrape_cmd.add_argument(
         "--delay",
@@ -108,8 +141,8 @@ def build_parser() -> argparse.ArgumentParser:
     scrape_cmd.add_argument(
         "--render-limit",
         type=int,
-        default=100,
-        help="Max recent articles included in the updated formatted document (default: 100).",
+        default=500,
+        help="Max recent articles included in the updated formatted document (default: 500).",
     )
 
     # Wayback historical scrape
@@ -221,9 +254,133 @@ def build_parser() -> argparse.ArgumentParser:
     export_cmd.add_argument("--out", type=Path, required=True, help="Output JSON file path.")
     export_cmd.add_argument("--limit", type=int, default=100, help="Max articles to export.")
 
+    # Clear latest scraped data
+    clear_latest_cmd = subparsers.add_parser(
+        "clearlatestdat",
+        help="Delete only the most recent scrape run and refresh the formatted report.",
+    )
+    clear_latest_cmd.add_argument(
+        "--render-out",
+        type=Path,
+        default=DEFAULT_REPORT_PATH,
+        help=f"Formatted report path to refresh or remove (default: {DEFAULT_REPORT_PATH}).",
+    )
+
+    # Clear all scraped data and generated output files
+    clear_all_cmd = subparsers.add_parser(
+        "clearalldat",
+        help="Delete all scraped news data, formatted reports, and exported files.",
+    )
+    clear_all_cmd.add_argument(
+        "--render-out",
+        type=Path,
+        default=DEFAULT_REPORT_PATH,
+        help=f"Formatted report path to remove (default: {DEFAULT_REPORT_PATH}).",
+    )
+
+    # Check previously scraped live URLs for silent edits
+    check_changes_cmd = subparsers.add_parser(
+        "checkchanges",
+        help="Re-fetch saved live articles and show side-by-side diffs for silent edits.",
+    )
+    check_changes_cmd.add_argument("--outlet", type=str, default=None, help="Filter by outlet ID.")
+    check_changes_cmd.add_argument("--limit", type=int, default=20, help="Max saved articles to re-check.")
+    check_changes_cmd.add_argument("--delay", type=float, default=1.0, help="Delay in seconds between requests.")
+    check_changes_cmd.add_argument("--timeout", type=float, default=15.0, help="HTTP timeout in seconds.")
+    check_changes_cmd.add_argument(
+        "--render-out",
+        type=Path,
+        default=DEFAULT_REPORT_PATH,
+        help=f"Formatted report path to refresh when edits are found (default: {DEFAULT_REPORT_PATH}).",
+    )
+
+    # Compare saved live articles against their oldest Wayback Machine snapshot
+    wb_diff_cmd = subparsers.add_parser(
+        "waybackdiff",
+        help="Compare saved articles against their oldest Wayback snapshot (side-by-side diff).",
+    )
+    wb_diff_cmd.add_argument("--outlet", type=str, default=None, help="Filter by outlet ID.")
+    wb_diff_cmd.add_argument("--limit", type=int, default=10, help="Max saved articles to check on Wayback.")
+    wb_diff_cmd.add_argument("--delay", type=float, default=2.0, help="Delay in seconds between Archive.org calls.")
+    wb_diff_cmd.add_argument("--timeout", type=float, default=15.0, help="HTTP timeout in seconds.")
+    wb_diff_cmd.add_argument(
+        "--render-out",
+        type=Path,
+        default=DEFAULT_REPORT_PATH,
+        help=f"Formatted report path to refresh when edits are found (default: {DEFAULT_REPORT_PATH}).",
+    )
+
+    # Display saved side-by-side diffs from SQLite
+    show_diffs_cmd = subparsers.add_parser(
+        "showdiffs",
+        help="Display all saved silent-edit side-by-side diffs from the database.",
+    )
+    show_diffs_cmd.add_argument("--article-id", type=int, default=None, help="Filter by article ID.")
+    show_diffs_cmd.add_argument("--limit", type=int, default=20, help="Max diffs to display.")
+
     # Wikidata outlet metadata lookup
     wiki_cmd = subparsers.add_parser("wikidata", help="Look up outlet country/owners on Wikidata.")
     wiki_cmd.add_argument("name", type=str, help="Exact outlet name (e.g. 'BBC News').")
+
+    # Ask any local Ollama model about a slice of scraped data or a text file
+    ask_cmd = subparsers.add_parser(
+        "ask",
+        help="Send any scraped data slice or text file to your local Ollama model with a custom prompt.",
+    )
+    ask_cmd.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help="Ollama model name (or set OLLAMA_MODEL env var).",
+    )
+    ask_cmd.add_argument(
+        "--host",
+        type=str,
+        default=DEFAULT_OLLAMA_HOST,
+        help=f"Ollama base URL (default: {DEFAULT_OLLAMA_HOST}).",
+    )
+    ask_cmd.add_argument("--data-file", type=Path, default=None, help="Optional text/report file to feed in.")
+    ask_cmd.add_argument("--article-id", type=str, default=None, help="Comma-separated article ID(s) from news.db.")
+    ask_cmd.add_argument("--outlet", type=str, default=None, help="Filter DB articles by outlet ID.")
+    ask_cmd.add_argument("--country", type=str, default=None, help="Filter DB articles by country.")
+    ask_cmd.add_argument(
+        "--source-type",
+        type=str,
+        choices=["live", "wayback"],
+        default=None,
+        help="Filter DB articles by live or wayback.",
+    )
+    ask_cmd.add_argument("--keyword", type=str, default=None, help="Filter DB articles by comma-separated keywords.")
+    ask_cmd.add_argument("--limit", type=int, default=10, help="Max DB articles to include (0 = all, default: 10).")
+    ask_cmd.add_argument(
+        "--include-diffs",
+        action="store_true",
+        help="Include side-by-side silent-edit diffs for matching articles.",
+    )
+    ask_cmd.add_argument("--prompt", type=str, default=None, help="Prompt text to send with the data.")
+    ask_cmd.add_argument("--prompt-file", type=Path, default=None, help="Read prompt from a file (e.g. instructions/...).")
+    ask_cmd.add_argument("--system-prompt", type=str, default=DEFAULT_SYSTEM_PROMPT, help="Custom system prompt.")
+    ask_cmd.add_argument(
+        "--num-ctx",
+        type=int,
+        default=None,
+        help="Context window size (default: auto-sized to fit the entire data slice + reply headroom).",
+    )
+    ask_cmd.add_argument("--no-think", action="store_true", help="Disable thinking trace for faster answers.")
+    ask_cmd.add_argument("--chat", action="store_true", help="Keep interactive follow-up chat open after reply.")
+    ask_cmd.add_argument(
+        "--save-to",
+        type=str,
+        choices=["ai1", "ai2", "people"],
+        default=None,
+        help="Save response back into SQLite for a single --article-id and refresh formatted_news.txt.",
+    )
+    ask_cmd.add_argument(
+        "--render-out",
+        type=Path,
+        default=DEFAULT_REPORT_PATH,
+        help=f"Formatted report path updated when --save-to is used (default: {DEFAULT_REPORT_PATH}).",
+    )
 
     return parser
 
@@ -249,15 +406,25 @@ def main(argv: list[str] | None = None) -> int:
             load_outlets(args.sources, _parse_csv_arg(args.outlets)),
             _parse_csv_arg(args.country),
         )
+        explicit_since = None
+        if args.since:
+            explicit_since, _ = parse_timestamp_utc(args.since)
+            if explicit_since is None:
+                parser.error(f"Could not parse --since timestamp: {args.since!r}")
+
         scraper = NewsScraper(
             db=db,
             delay_seconds=args.delay,
             timeout_seconds=args.timeout,
+            max_per_outlet=args.max_per_outlet,
+            overlap_minutes=args.overlap_minutes,
         )
         stats = scraper.scrape_outlets(
             outlets=outlets,
             keywords=_parse_csv_arg(args.keyword),
             limit_per_outlet=args.perlatestlimit,
+            since=explicit_since,
+            ignore_history=args.ignore_history,
         )
         print(json.dumps(stats, indent=2))
         if args.render_out is not None:
@@ -326,6 +493,235 @@ def main(argv: list[str] | None = None) -> int:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(articles, indent=2, ensure_ascii=False), encoding="utf-8")
         print(f"Exported {len(articles)} articles to {args.out}")
+        return 0
+
+    if args.command == "clearlatestdat":
+        deleted_count, run_id = db.clear_latest_data()
+        remaining = db.list_articles(limit=100)
+        if args.render_out is not None:
+            if remaining:
+                write_formatted_document(remaining, args.render_out)
+                print(
+                    f"Cleared {deleted_count} articles from latest run ({run_id or 'legacy'}). "
+                    f"Updated {args.render_out} ({len(remaining)} articles remaining)."
+                )
+            else:
+                if args.render_out.exists():
+                    args.render_out.unlink()
+                print(
+                    f"Cleared {deleted_count} articles from latest run ({run_id or 'legacy'}). "
+                    "No articles remain."
+                )
+        else:
+            print(f"Cleared {deleted_count} articles from latest run ({run_id or 'legacy'}).")
+        return 0
+
+    if args.command == "clearalldat":
+        deleted_count = db.clear_all_data()
+        removed_files: list[str] = []
+        data_dir = args.db.parent
+        if data_dir.exists():
+            for pattern in ("*.txt", "*.json"):
+                for file_path in data_dir.glob(pattern):
+                    if file_path.is_file():
+                        file_path.unlink()
+                        removed_files.append(str(file_path))
+        if args.render_out is not None and args.render_out.exists() and args.render_out.is_file():
+            args.render_out.unlink()
+            removed_files.append(str(args.render_out))
+
+        print(
+            f"Cleared all {deleted_count} articles from {args.db} "
+            f"and removed {len(removed_files)} output file(s)."
+        )
+        return 0
+
+    if args.command in ("checkchanges", "waybackdiff"):
+        outlets_map = {o.id: o for o in load_outlets(args.sources)}
+        checker = RevisionChecker(
+            db=db,
+            delay_seconds=args.delay,
+            timeout_seconds=args.timeout,
+            outlets_by_id=outlets_map,
+        )
+        if args.command == "checkchanges":
+            stats = checker.check_local_changes(outlet_id=args.outlet, limit=args.limit)
+        else:
+            stats = checker.check_wayback_changes(outlet_id=args.outlet, limit=args.limit)
+
+        revs = stats.pop("revisions", [])
+        print(json.dumps(stats, indent=2))
+        for rev in revs:
+            print(
+                f"\n[DIFF #{rev['id']}] Article #{rev['article_id']} ({rev['outlet_name']}): "
+                f"{rev['new_url']}"
+            )
+            print(
+                format_side_by_side_diff(
+                    old_label=f"OLD ({rev['comparison_source']} @ {rev['old_timestamp']})",
+                    new_label="NEW (current)",
+                    old_title=rev["old_title"],
+                    new_title=rev["new_title"],
+                    sentence_changes=rev["changes"],
+                    removed_links=rev["removed_links"],
+                    added_links=rev["added_links"],
+                )
+            )
+        if revs and args.render_out is not None:
+            articles = db.list_articles(limit=100)
+            write_formatted_document(articles, args.render_out)
+            print(f"\nUpdated formatted report with diffs: {args.render_out}")
+        return 0
+
+    if args.command == "showdiffs":
+        revs = db.list_revisions(article_id=args.article_id, limit=args.limit)
+        for rev in revs:
+            print(
+                f"[DIFF #{rev['id']}] Article #{rev['article_id']} ({rev['outlet_name']}): "
+                f"{rev['new_url']}"
+            )
+            print(
+                format_side_by_side_diff(
+                    old_label=f"OLD ({rev['comparison_source']} @ {rev['old_timestamp']})",
+                    new_label="NEW (current)",
+                    old_title=rev["old_title"],
+                    new_title=rev["new_title"],
+                    sentence_changes=rev["changes"],
+                    removed_links=rev["removed_links"],
+                    added_links=rev["added_links"],
+                )
+            )
+            print()
+        print(f"Total diffs shown: {len(revs)}")
+        return 0
+
+    if args.command == "ask":
+        import os
+
+        model_name = args.model or os.environ.get("OLLAMA_MODEL")
+        if not model_name:
+            parser.error("Provide --model <ollama_model_name> or set OLLAMA_MODEL.")
+
+        article_ids: list[int] | None = None
+        if args.article_id:
+            article_ids = [int(x.strip()) for x in args.article_id.split(",") if x.strip()]
+
+        data_text, matched_ids = build_data_slice(
+            db=db,
+            article_ids=article_ids,
+            outlet_id=args.outlet,
+            country=args.country,
+            source_type=args.source_type,
+            keywords=_parse_csv_arg(args.keyword),
+            limit=None if args.limit == 0 else args.limit,
+            include_diffs=args.include_diffs,
+            data_file=args.data_file,
+        )
+        if not data_text:
+            print("No matching articles or file content found for the selected filters.", file=sys.stderr)
+            return 1
+
+        prompt_parts: list[str] = []
+        if args.prompt_file is not None:
+            prompt_parts.append(args.prompt_file.read_text(encoding="utf-8").strip())
+        if args.prompt:
+            prompt_parts.append(args.prompt.strip())
+
+        if not prompt_parts:
+            if args.chat:
+                prompt_parts.append(input("You> ").strip())
+            else:
+                parser.error("Provide --prompt, --prompt-file, or use --chat.")
+
+        initial_user_msg = "\n\n".join(prompt_parts) + "\n\n=== PROVIDED DATA ===\n" + data_text
+        messages = [
+            {"role": "system", "content": args.system_prompt},
+            {"role": "user", "content": initial_user_msg},
+        ]
+
+        resolved_ctx = (
+            args.num_ctx
+            if args.num_ctx is not None
+            else estimate_context_window(args.system_prompt + "\n" + initial_user_msg)
+        )
+        print(
+            f"[ask] model={model_name} | articles={len(matched_ids)} | "
+            f"data_chars={len(data_text)} | num_ctx={resolved_ctx} | think={not args.no_think}"
+        )
+
+        def _stream_printer() -> Any:
+            state = {"mode": None}
+
+            def _emit(kind: str, chunk: str) -> None:
+                if kind == "thinking" and state["mode"] != "thinking":
+                    print("\n=== THINKING ===", flush=True)
+                    state["mode"] = "thinking"
+                elif kind == "content" and state["mode"] != "content":
+                    print("\n\n=== RESPONSE ===", flush=True)
+                    state["mode"] = "content"
+                print(chunk, end="", flush=True)
+
+            return _emit
+
+        _, reply_text, meta = ask_ollama(
+            model=model_name,
+            messages=messages,
+            host=args.host,
+            num_ctx=resolved_ctx,
+            think=not args.no_think,
+            stream=True,
+            stream_fn=_stream_printer(),
+        )
+        print(
+            f"\n\n[done] prompt_tokens={meta.get('prompt_eval_count')} | "
+            f"output_tokens={meta.get('eval_count')}"
+        )
+
+        if args.save_to:
+            if len(matched_ids) != 1:
+                print(
+                    f"Skipping --save-to {args.save_to}: expected exactly 1 matched article, got {len(matched_ids)}.",
+                    file=sys.stderr,
+                )
+            else:
+                target_id = matched_ids[0]
+                if args.save_to == "ai1":
+                    db.update_ai_fields(target_id, ai1_output=reply_text)
+                elif args.save_to == "ai2":
+                    db.update_ai_fields(target_id, ai2_output=reply_text)
+                else:
+                    db.update_ai_fields(target_id, people_background=reply_text)
+                if args.render_out is not None:
+                    write_formatted_document(db.list_articles(limit=500), args.render_out)
+                print(f"Saved response to {args.save_to} for article #{target_id}.")
+
+        if args.chat:
+            messages.append({"role": "assistant", "content": reply_text})
+            while True:
+                try:
+                    follow_up = input("\nYou> ").strip()
+                except EOFError:
+                    break
+                if not follow_up or follow_up.lower() in ("/bye", "exit", "quit"):
+                    break
+                messages.append({"role": "user", "content": follow_up})
+                follow_ctx = (
+                    args.num_ctx
+                    if args.num_ctx is not None
+                    else estimate_context_window("\n".join(m["content"] for m in messages))
+                )
+                _, reply_text, _ = ask_ollama(
+                    model=model_name,
+                    messages=messages,
+                    host=args.host,
+                    num_ctx=follow_ctx,
+                    think=not args.no_think,
+                    stream=True,
+                    stream_fn=_stream_printer(),
+                )
+                print()
+                messages.append({"role": "assistant", "content": reply_text})
+
         return 0
 
     return 1

@@ -7,9 +7,9 @@ import time
 from typing import Any, Callable
 
 from .config import OutletConfig, ScrapedArticle
-from .db import NewsDatabase
+from .db import NewsDatabase, new_run_id
 from .scraper import _default_extract
-from .text_utils import extract_media_urls, matches_keywords
+from .text_utils import extract_article_links, extract_media_urls, matches_keywords
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +82,7 @@ class WaybackScraper:
         """Search Wayback snapshots per outlet, filter by keyword in URL/text, and save."""
         stats = {"snapshots_checked": 0, "saved": 0, "skipped_existing": 0, "failed": 0}
         query_tag = ",".join(keywords)
+        run_id = new_run_id()
 
         for outlet in outlets:
             self.db.upsert_outlet(outlet)
@@ -156,7 +157,9 @@ class WaybackScraper:
                         author=extracted.get("author"),
                         published_at=extracted.get("date"),
                         media_urls=extract_media_urls(page, archive_url),
+                        article_links=extract_article_links(page, archive_url),
                         query_tag=query_tag,
+                        run_id=run_id,
                     )
                     article_id = self.db.save_article(article)
                     if article_id is not None:
