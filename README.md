@@ -6,8 +6,9 @@
 
 ## What the Scraper Does
 
-1. **Time-Window Live Scraping (`main.py scrape`)**
-   - Scrapes **18 outlets** configured in `sources.json` (12 major international outlets + 6 Indian national English outlets).
+1. **Global + Home-Country Live Scraping (`main.py setcountry`, `main.py scrape`)**
+   - Comes with **12 global/international outlets** configured in `sources.json`.
+   - **Choose your own home country:** Run `python main.py setcountry "<Your Country>"` to automatically look up national news websites for any country via **Wikidata SPARQL**, probe their RSS feeds, and save them locally in `home_sources.json` (gitignored, so each user configures their own country).
    - Stores outlet metadata alongside each article: country, editorial leaning (`which winged`), corporate owners/funding, and key people.
    - Extracts embedded video/player URLs, outbound links, and splits article bodies into citation-indexed sentences (`DOC-<id>-S<n>`).
    - **Smart Checkpoint Window:** On first run, scrapes from `00:00` today (local timezone) up to the exact start time of the scrape. That start time is saved per outlet so every future run automatically fetches from your last scrape up to the new start time—even if you skip a day.
@@ -18,7 +19,7 @@
    - Automatically formats scraped articles (and detected diffs) into a consistent template with blank slots (`[ai1 output]`, `[ai2 output]`, `[names mentioned in news and background of the people]`) ready for your AI stages to populate.
 4. **BYO-AI Terminal Runner (`main.py ask`)**
    - Feed any slice of `data/news.db` (or any text file) into your own local Ollama model with your custom prompt or instruction file—automatically sizing the context window (`num_ctx`) to fit the entire input without silently truncating data.
-   - Automatically creates an `./outputs/` folder in your current directory and saves every response (and follow-up chat) into a timestamped `.txt` file (or a custom path via `--out`).
+   - Displays a live terminal progress bar during prefill & generation (pass `--bar-only` for a clean single-line progress bar) and automatically saves responses into `./outputs/ask_<timestamp>_<model>.txt`.
 
 ## Setup (Scraper Only)
 
@@ -37,11 +38,16 @@ scrapling install
 # Show all commands, every --flag with descriptions, and quick examples
 python main.py /help
 
+# Optional: auto-discover national outlets for your home country (e.g. Germany, Japan, India, Brazil)
+python main.py setcountry "<Your Country>" --limit 6
+python main.py setcountry "<Your Country>" --lang en --limit 6   # optional language filter
+
 # Scrape all new articles since last scrape (or 00:00 local today on first run)
 python main.py scrape
 
-# Scrape only Indian national outlets (or cap to N articles per outlet)
-python main.py scrape --country India --perlatestlimit 5
+# Scrape only your configured home-country outlets (or filter by country / cap per outlet)
+python main.py scrape --home-only --perlatestlimit 5
+python main.py scrape --country "<Your Country>" --perlatestlimit 5
 
 # Inspect or export scraped database
 python main.py inspectlatest --limit 5
@@ -59,7 +65,7 @@ python main.py clearlatestdat
 python main.py clearalldat
 
 # Ask your own local Ollama model about any data slice or text file (auto-sizes num_ctx)
-python main.py ask --model <your-ollama-model> --country India --keyword "tariff" --include-diffs --prompt "Compare the framing across outlets."
+python main.py ask --model <your-ollama-model> --keyword "tariff" --include-diffs --prompt "Compare the framing across outlets."
 python main.py ask --model <your-ollama-model> --data-file data/formatted_news.txt --prompt-file instructions/01_ai1_psychology_framing.md --chat
 ```
 
@@ -79,4 +85,4 @@ Prompt templates and stage specs for your own AI models live in [`instructions/`
 2. **Automated Multi-Stage Local LLM Pipeline**
    - Local run LLMs each with their instructions on what to do on the data such as seeing what intention the text has and what emotions the article conveys
    - Compares the data from two different sites to see how the data is put together
-   - Compares global and local news site reports to compare framing of situations
+   - Compares global and home-country news site reports to compare framing of situations

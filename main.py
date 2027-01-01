@@ -20,15 +20,19 @@ from news_bot.ask_ai import (
 )
 from news_bot.config import (
     DEFAULT_DB_PATH,
+    DEFAULT_HOME_SOURCES_PATH,
     DEFAULT_REPORT_PATH,
     DEFAULT_SOURCES_PATH,
     OutletConfig,
     load_outlets,
+    save_home_sources,
 )
+from news_bot.country_discovery import discover_country_outlets
 from news_bot.date_utils import parse_timestamp_utc
 from news_bot.db import NewsDatabase
 from news_bot.diff_utils import format_side_by_side_diff
 from news_bot.formatter import write_formatted_document
+from news_bot.progress import AskProgressTracker
 from news_bot.revisions import RevisionChecker
 from news_bot.scraper import NewsScraper
 from news_bot.wayback import WaybackScraper
@@ -58,7 +62,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--sources",
         type=Path,
         default=DEFAULT_SOURCES_PATH,
-        help="Path to sources.json outlet registry.",
+        help="Path to sources.json global outlet registry.",
+    )
+    parser.add_argument(
+        "--home-sources",
+        type=Path,
+        default=DEFAULT_HOME_SOURCES_PATH,
+        help="Path to home_sources.json user home-country outlet registry.",
     )
     parser.add_argument(
         "--db",
@@ -80,13 +90,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--outlets",
         type=str,
         default=None,
-        help="Comma-separated outlet IDs (e.g. bbc,thehindu). Defaults to all.",
+        help="Comma-separated outlet IDs (e.g. bbc,guardian). Defaults to all.",
     )
     scrape_cmd.add_argument(
         "--country",
         type=str,
         default=None,
-        help="Comma-separated country filter (e.g. India or 'United States,United Kingdom').",
+        help="Comma-separated country filter (e.g. 'United Kingdom,Germany').",
+    )
+    scrape_cmd.add_argument(
+        "--home-only",
+        action="store_true",
+        help="Scrape only the national outlets configured via `setcountry`.",
     )
     scrape_cmd.add_argument(
         "--keyword",
@@ -390,6 +405,46 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Output .txt file path (default: auto-creates ./outputs/ask_<timestamp>_<model>.txt).",
     )
+    ask_cmd.add_argument(
+        "--bar-only",
+        action="store_true",
+        help="Show only a single-line live progress bar in the terminal while saving output to ./outputs/.",
+    )
+
+    # Discover & save national outlets for a chosen home country
+    set_country_cmd = subparsers.add_parser(
+        "setcountry",
+        help="Auto-discover national news outlets for your chosen home country and save to home_sources.json.",
+    )
+    set_country_cmd.add_argument(
+        "country",
+        nargs="?",
+        default=None,
+        help="Country name in English (e.g. 'India', 'Germany', 'Japan', 'Brazil').",
+    )
+    set_country_cmd.add_argument(
+        "--limit",
+        type=int,
+        default=6,
+        help="Number of national outlets to discover (default: 6).",
+    )
+    set_country_cmd.add_argument(
+        "--lang",
+        type=str,
+        default=None,
+        help="Optional HTML language code filter (e.g. en, de, ja, pt).",
+    )
+    set_country_cmd.add_argument(
+        "--timeout",
+        type=float,
+        default=10.0,
+        help="Timeout in seconds when probing outlet homepages/RSS feeds (default: 10.0).",
+    )
+    set_country_cmd.add_argument(
+        "--clear",
+        action="store_true",
+        help="Remove home_sources.json and revert to global sources only.",
+    )
 
     # Full command & --flag cheat sheet (also reachable via `/help`)
     help_cmd = subparsers.add_parser(
@@ -455,8 +510,9 @@ def format_full_help(parser: argparse.ArgumentParser, topic: str | None = None) 
         [
             "",
             "Quick Examples:",
+            "  python main.py setcountry \"<Your Country>\" --limit 6   # auto-discover national outlets for your home country",
             "  python main.py scrape                                  # scrape all new news since last run (or 00:00 today)",
-            "  python main.py scrape --country India --perlatestlimit 5",
+            "  python main.py scrape --home-only --perlatestlimit 5   # scrape only your configured home-country outlets",
             "  python main.py inspectlatest --limit 5                 # preview latest articles",
             "  python main.py inspectall                              # view all stored articles & sentences",
             "  python main.py waybackdiff --limit 10                  # compare saved articles vs oldest Wayback snapshot",
@@ -464,7 +520,7 @@ def format_full_help(parser: argparse.ArgumentParser, topic: str | None = None) 
             "  python main.py showdiffs                               # view all saved silent-edit diffs",
             "  python main.py clearlatestdat                          # delete only the latest scrape batch",
             "  python main.py clearalldat                             # wipe all scraped data & generated files",
-            "  python main.py ask --model <model> --country India --include-diffs --prompt \"Analyze framing\" --chat",
+            "  python main.py ask --model <model> --include-diffs --prompt \"Analyze framing\" --chat",
         ]
     )
     return "\n".join(lines)
@@ -492,11 +548,48 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(rows, indent=2, ensure_ascii=False))
         return 0
 
+    if args.command == "setcountry":
+        if args.clear:
+            if args.home_sources.exists():
+                args.home_sources.unlink()
+                print(f"Removed {args.home_sources}. Reverted to global sources only.")
+            else:
+                print(f"No home sources file found at {args.home_sources}.")
+            return 0
+
+        if not args.country:
+            parser.error("Provide a country name (e.g. `python main.py setcountry \"Germany\"`) or --clear.")
+
+        discovered = discover_country_outlets(
+            country=args.country,
+            limit=args.limit,
+            lang=args.lang,
+            timeout_seconds=args.timeout,
+        )
+        if not discovered:
+            print(
+                f"No reachable national news outlets found on Wikidata for {args.country!r}.",
+                file=sys.stderr,
+            )
+            return 1
+
+        saved_path = save_home_sources(args.country, discovered, args.home_sources)
+        print(f"Saved {len(discovered)} national outlets for {args.country} -> {saved_path}")
+        for outlet in discovered:
+            rss_info = outlet.rss_feeds[0] if outlet.rss_feeds else "section fallback"
+            print(f"  - {outlet.name} ({outlet.domain}) | rss: {rss_info}")
+        return 0
+
     db = NewsDatabase(args.db)
 
     if args.command == "scrape":
         outlets = _filter_by_country(
-            load_outlets(args.sources, _parse_csv_arg(args.outlets)),
+            load_outlets(
+                args.sources,
+                _parse_csv_arg(args.outlets),
+                home_sources_path=args.home_sources,
+                home_only=args.home_only,
+            ),
             _parse_csv_arg(args.country),
         )
         explicit_since = None
@@ -528,7 +621,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "wayback":
         outlets = _filter_by_country(
-            load_outlets(args.sources, _parse_csv_arg(args.outlets)),
+            load_outlets(
+                args.sources,
+                _parse_csv_arg(args.outlets),
+                home_sources_path=args.home_sources,
+            ),
             _parse_csv_arg(args.country),
         )
         keywords = _parse_csv_arg(args.keyword) or []
@@ -630,7 +727,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command in ("checkchanges", "waybackdiff"):
-        outlets_map = {o.id: o for o in load_outlets(args.sources)}
+        outlets_map = {
+            o.id: o
+            for o in load_outlets(args.sources, home_sources_path=args.home_sources)
+        }
         checker = RevisionChecker(
             db=db,
             delay_seconds=args.delay,
@@ -742,10 +842,18 @@ def main(argv: list[str] | None = None) -> int:
             f"data_chars={len(data_text)} | num_ctx={resolved_ctx} | think={not args.no_think}"
         )
 
-        def _stream_printer() -> Any:
+        def _run_with_progress(
+            turn_messages: list[dict[str, str]],
+            turn_ctx: int,
+        ) -> tuple[str, str, dict[str, Any]]:
+            est_tokens = max(1, sum(len(m.get("content", "")) for m in turn_messages) // 3)
+            tracker = AskProgressTracker(est_prompt_tokens=est_tokens, bar_only=args.bar_only)
             state = {"mode": None}
 
             def _emit(kind: str, chunk: str) -> None:
+                tracker.on_chunk(kind, chunk)
+                if args.bar_only:
+                    return
                 if kind == "thinking" and state["mode"] != "thinking":
                     print("\n=== THINKING ===", flush=True)
                     state["mode"] = "thinking"
@@ -754,21 +862,29 @@ def main(argv: list[str] | None = None) -> int:
                     state["mode"] = "content"
                 print(chunk, end="", flush=True)
 
-            return _emit
+            tracker.start_prefill()
+            try:
+                t_text, c_text, turn_meta = ask_ollama(
+                    model=model_name,
+                    messages=turn_messages,
+                    host=args.host,
+                    num_ctx=turn_ctx,
+                    think=not args.no_think,
+                    stream=True,
+                    stream_fn=_emit,
+                )
+            finally:
+                tracker.stop()
 
-        thinking_text, reply_text, meta = ask_ollama(
-            model=model_name,
-            messages=messages,
-            host=args.host,
-            num_ctx=resolved_ctx,
-            think=not args.no_think,
-            stream=True,
-            stream_fn=_stream_printer(),
-        )
-        print(
-            f"\n\n[done] prompt_tokens={meta.get('prompt_eval_count')} | "
-            f"output_tokens={meta.get('eval_count')}"
-        )
+            if not args.bar_only:
+                print()
+            tracker.finish(
+                prompt_tokens=turn_meta.get("prompt_eval_count"),
+                output_tokens=turn_meta.get("eval_count"),
+            )
+            return t_text, c_text, turn_meta
+
+        thinking_text, reply_text, meta = _run_with_progress(messages, resolved_ctx)
 
         output_file = args.out or build_default_output_path(
             model_name,
@@ -823,15 +939,7 @@ def main(argv: list[str] | None = None) -> int:
                     if args.num_ctx is not None
                     else estimate_context_window("\n".join(m["content"] for m in messages))
                 )
-                follow_thinking, reply_text, follow_meta = ask_ollama(
-                    model=model_name,
-                    messages=messages,
-                    host=args.host,
-                    num_ctx=follow_ctx,
-                    think=not args.no_think,
-                    stream=True,
-                    stream_fn=_stream_printer(),
-                )
+                follow_thinking, reply_text, follow_meta = _run_with_progress(messages, follow_ctx)
                 save_ask_output(
                     output_path=output_file,
                     model=model_name,
@@ -843,7 +951,7 @@ def main(argv: list[str] | None = None) -> int:
                     meta=follow_meta,
                     append_followup=True,
                 )
-                print(f"\n[saved] Appended reply to: {output_file}")
+                print(f"[saved] Appended reply to: {output_file}")
                 messages.append({"role": "assistant", "content": reply_text})
 
         return 0

@@ -8,6 +8,7 @@ __pycache__/
 # Local scraped data & SQLite databases
 data/
 outputs/
+home_sources.json
 *.db
 *.sqlite
 *.sqlite3
