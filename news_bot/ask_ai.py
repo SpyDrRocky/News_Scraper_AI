@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 from typing import Any, Callable
 from urllib.error import URLError
 from urllib.request import Request, urlopen
@@ -228,3 +229,64 @@ def ask_ollama(
         ) from exc
 
     return "".join(thinking_parts), "".join(content_parts), final_meta
+
+
+def build_default_output_path(
+    model: str,
+    timestamp_iso: str,
+    base_dir: Path | None = None,
+) -> Path:
+    """Create `<cwd>/outputs/` and return a timestamped `.txt` output file path."""
+    out_dir = (base_dir if base_dir is not None else Path.cwd()) / "outputs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    safe_ts = re.sub(r"[^0-9T]+", "", timestamp_iso)[:15] or "run"
+    short_model = model.split("/")[-1].split(":")[0]
+    safe_model = re.sub(r"[^A-Za-z0-9._-]+", "_", short_model)[:40] or "model"
+    return out_dir / f"ask_{safe_ts}_{safe_model}.txt"
+
+
+def save_ask_output(
+    output_path: Path,
+    model: str,
+    prompt_text: str,
+    matched_ids: list[int],
+    resolved_ctx: int,
+    thinking_text: str,
+    response_text: str,
+    meta: dict[str, Any] | None = None,
+    append_followup: bool = False,
+) -> Path:
+    """Write or append an `ask` run's response to a `.txt` file, ensuring parent folder exists."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    meta = meta or {}
+
+    if not append_followup:
+        sections = [
+            f"MODEL: {model}",
+            f"ARTICLES: {matched_ids if matched_ids else 'file/custom'}",
+            f"NUM_CTX: {resolved_ctx}",
+            f"PROMPT_TOKENS: {meta.get('prompt_eval_count')} | OUTPUT_TOKENS: {meta.get('eval_count')}",
+            "",
+            "=== PROMPT ===",
+            prompt_text.strip(),
+            "",
+        ]
+        if thinking_text.strip():
+            sections.extend(["=== THINKING ===", thinking_text.strip(), ""])
+        sections.extend(["=== RESPONSE ===", response_text.strip(), ""])
+        output_path.write_text("\n".join(sections), encoding="utf-8")
+    else:
+        sections = [
+            "",
+            "-" * 60,
+            "=== FOLLOW-UP PROMPT ===",
+            prompt_text.strip(),
+            "",
+        ]
+        if thinking_text.strip():
+            sections.extend(["=== THINKING ===", thinking_text.strip(), ""])
+        sections.extend(["=== RESPONSE ===", response_text.strip(), ""])
+        with output_path.open("a", encoding="utf-8") as handle:
+            handle.write("\n".join(sections))
+
+    return output_path

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import json
 import logging
 import sys
@@ -13,7 +14,9 @@ from news_bot.ask_ai import (
     DEFAULT_SYSTEM_PROMPT,
     ask_ollama,
     build_data_slice,
+    build_default_output_path,
     estimate_context_window,
+    save_ask_output,
 )
 from news_bot.config import (
     DEFAULT_DB_PATH,
@@ -381,13 +384,103 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_REPORT_PATH,
         help=f"Formatted report path updated when --save-to is used (default: {DEFAULT_REPORT_PATH}).",
     )
+    ask_cmd.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Output .txt file path (default: auto-creates ./outputs/ask_<timestamp>_<model>.txt).",
+    )
+
+    # Full command & --flag cheat sheet (also reachable via `/help`)
+    help_cmd = subparsers.add_parser(
+        "help",
+        help="Show all commands, every --flag with descriptions, and quick examples (or `/help`).",
+    )
+    help_cmd.add_argument(
+        "topic",
+        nargs="?",
+        default=None,
+        help="Optional command name to show detailed help for (e.g. `scrape`, `ask`).",
+    )
 
     return parser
 
 
+def format_full_help(parser: argparse.ArgumentParser, topic: str | None = None) -> str:
+    """Build a complete cheat sheet of every command and its --flags from `parser`."""
+    subparser_actions = [
+        action for action in parser._actions if isinstance(action, argparse._SubParsersAction)
+    ]
+    sub_map: dict[str, argparse.ArgumentParser] = {}
+    sub_helps: dict[str, str] = {}
+    for act in subparser_actions:
+        sub_map.update(act.choices)
+        for choice_action in act._choices_actions:
+            sub_helps[choice_action.dest] = choice_action.help or ""
+
+    if topic:
+        clean_topic = topic.lstrip("/")
+        if clean_topic in sub_map:
+            return sub_map[clean_topic].format_help()
+        return f"Unknown command '{topic}'. Available: {', '.join(sub_map.keys())}\n"
+
+    lines = [
+        "NEWS-BOT COMMAND CHEAT SHEET (`python main.py /help` or `python main.py help <command>`)",
+        "",
+        "Global flags (place before the command):",
+    ]
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction) or not action.option_strings:
+            continue
+        flags = ", ".join(action.option_strings)
+        lines.append(f"  {flags:<22} {action.help or ''}")
+
+    lines.append("")
+    lines.append("Commands & Flags:")
+    for name, sub in sub_map.items():
+        summary = sub_helps.get(name, "")
+        lines.append(f"\n  {name}  —  {summary}")
+        for action in sub._actions:
+            if action.dest == "help":
+                continue
+            if action.option_strings:
+                flags = ", ".join(action.option_strings)
+                if action.choices:
+                    flags = f"{flags} {{{','.join(str(c) for c in action.choices)}}}"
+                lines.append(f"      {flags:<34} {action.help or ''}")
+            else:
+                lines.append(f"      <{action.dest}>{' ' * max(1, 32 - len(action.dest))} {action.help or ''}")
+
+    lines.extend(
+        [
+            "",
+            "Quick Examples:",
+            "  python main.py scrape                                  # scrape all new news since last run (or 00:00 today)",
+            "  python main.py scrape --country India --perlatestlimit 5",
+            "  python main.py inspectlatest --limit 5                 # preview latest articles",
+            "  python main.py inspectall                              # view all stored articles & sentences",
+            "  python main.py waybackdiff --limit 10                  # compare saved articles vs oldest Wayback snapshot",
+            "  python main.py checkchanges --limit 20                 # re-fetch live URLs & show side-by-side diffs",
+            "  python main.py showdiffs                               # view all saved silent-edit diffs",
+            "  python main.py clearlatestdat                          # delete only the latest scrape batch",
+            "  python main.py clearalldat                             # wipe all scraped data & generated files",
+            "  python main.py ask --model <model> --country India --include-diffs --prompt \"Analyze framing\" --chat",
+        ]
+    )
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] in ("/help", "--help-all", "-H"):
+        raw_argv[0] = "help"
+
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
+
+    if args.command == "help":
+        print(format_full_help(parser, topic=args.topic))
+        return 0
 
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
@@ -663,7 +756,7 @@ def main(argv: list[str] | None = None) -> int:
 
             return _emit
 
-        _, reply_text, meta = ask_ollama(
+        thinking_text, reply_text, meta = ask_ollama(
             model=model_name,
             messages=messages,
             host=args.host,
@@ -676,6 +769,23 @@ def main(argv: list[str] | None = None) -> int:
             f"\n\n[done] prompt_tokens={meta.get('prompt_eval_count')} | "
             f"output_tokens={meta.get('eval_count')}"
         )
+
+        output_file = args.out or build_default_output_path(
+            model_name,
+            datetime.now().astimezone().isoformat(),
+        )
+        save_ask_output(
+            output_path=output_file,
+            model=model_name,
+            prompt_text="\n\n".join(prompt_parts),
+            matched_ids=matched_ids,
+            resolved_ctx=resolved_ctx,
+            thinking_text=thinking_text,
+            response_text=reply_text,
+            meta=meta,
+            append_followup=False,
+        )
+        print(f"[saved] Output written to: {output_file}")
 
         if args.save_to:
             if len(matched_ids) != 1:
@@ -704,13 +814,16 @@ def main(argv: list[str] | None = None) -> int:
                     break
                 if not follow_up or follow_up.lower() in ("/bye", "exit", "quit"):
                     break
+                if follow_up.lower() == "/help":
+                    print("Chat commands: /help (show this), /bye or exit or quit (leave chat).")
+                    continue
                 messages.append({"role": "user", "content": follow_up})
                 follow_ctx = (
                     args.num_ctx
                     if args.num_ctx is not None
                     else estimate_context_window("\n".join(m["content"] for m in messages))
                 )
-                _, reply_text, _ = ask_ollama(
+                follow_thinking, reply_text, follow_meta = ask_ollama(
                     model=model_name,
                     messages=messages,
                     host=args.host,
@@ -719,7 +832,18 @@ def main(argv: list[str] | None = None) -> int:
                     stream=True,
                     stream_fn=_stream_printer(),
                 )
-                print()
+                save_ask_output(
+                    output_path=output_file,
+                    model=model_name,
+                    prompt_text=follow_up,
+                    matched_ids=matched_ids,
+                    resolved_ctx=follow_ctx,
+                    thinking_text=follow_thinking,
+                    response_text=reply_text,
+                    meta=follow_meta,
+                    append_followup=True,
+                )
+                print(f"\n[saved] Appended reply to: {output_file}")
                 messages.append({"role": "assistant", "content": reply_text})
 
         return 0

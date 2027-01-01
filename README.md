@@ -18,6 +18,7 @@
    - Automatically formats scraped articles (and detected diffs) into a consistent template with blank slots (`[ai1 output]`, `[ai2 output]`, `[names mentioned in news and background of the people]`) ready for your AI stages to populate.
 4. **BYO-AI Terminal Runner (`main.py ask`)**
    - Feed any slice of `data/news.db` (or any text file) into your own local Ollama model with your custom prompt or instruction file—automatically sizing the context window (`num_ctx`) to fit the entire input without silently truncating data.
+   - Automatically creates an `./outputs/` folder in your current directory and saves every response (and follow-up chat) into a timestamped `.txt` file (or a custom path via `--out`).
 
 ## Setup (Scraper Only)
 
@@ -33,6 +34,9 @@ scrapling install
 ## Usage
 
 ```bash
+# Show all commands, every --flag with descriptions, and quick examples
+python main.py /help
+
 # Scrape all new articles since last scrape (or 00:00 local today on first run)
 python main.py scrape
 
